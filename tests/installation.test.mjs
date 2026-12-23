@@ -2,14 +2,16 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, parse, relative, resolve } from 'node:path';
+import { basename, dirname, join, parse, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const distributionInstaller = resolve(here, '..', 'skill', 'ait', 'install.mjs');
+const distribution = resolve(here, '..', 'skill', 'ait');
+const distributionInstaller = join(distribution, 'install.mjs');
+const skillVersion = '0.4.0';
+const coreVersion = '0.4.3';
 const owners = [];
 let coreTarball;
 let npmCache;
@@ -27,7 +29,7 @@ function run(command, args, cwd, extra = {}) {
     windowsHide: true,
     timeout: 120_000,
     maxBuffer: 16 * 1024 * 1024,
-    env: { ...process.env, npm_config_cache: npmCache, NPM_CONFIG_CACHE: npmCache, npm_config_offline: 'true', npm_config_audit: 'false', npm_config_fund: 'false', ...extra.env },
+    env: { ...process.env, npm_config_cache: npmCache, NPM_CONFIG_CACHE: npmCache, npm_config_offline: 'true', NPM_CONFIG_OFFLINE: 'true', npm_config_audit: 'false', npm_config_fund: 'false', ...extra.env },
     input: extra.input ?? '',
   });
   if (result.error) throw result.error;
@@ -75,7 +77,7 @@ function fixture(root) {
   writeFileSync(join(skill, 'references', 'fixture.md'), 'reference\n', 'utf8');
   writeFileSync(join(skill, 'sub-skills', 'fixture.md'), 'sub-skill\n', 'utf8');
   writeFileSync(join(skill, 'templates', 'fixture.md'), 'template\n', 'utf8');
-  writeFileSync(join(skill, '.claude-plugin', 'plugin.json'), '{"name":"ait","version":"0.3.0"}\n', 'utf8');
+  copyFileSync(join(distribution, '.claude-plugin', 'plugin.json'), join(skill, '.claude-plugin', 'plugin.json'));
   return skill;
 }
 
@@ -84,37 +86,39 @@ function invoke(installer, command, prefix, backup, extra = [], options = {}) {
 }
 
 function makeTarball() {
-  // Package the actual installed core with its actual dependencies. This tests
-  // a real npm tarball install without depending on a user's registry cache.
-  const req = createRequire(distributionInstaller);
-  const packageRoot = (entry, name) => {
-    let dir = dirname(entry);
-    for (;;) {
-      const manifest = join(dir, 'package.json');
-      if (existsSync(manifest) && JSON.parse(readFileSync(manifest,'utf8')).name === name) return dir;
-      const parent=dirname(dir);assert.notEqual(parent,dir,`Cannot find package ${name}`);dir=parent;
-    }
-  };
-  const source = packageRoot(req.resolve('ait-core'),'ait-core');
+  // Use the Skill's independent production install to retain npm's layout,
+  // including scoped packages and nested versions of transitive dependencies.
+  const installedModules = join(distribution, 'node_modules');
+  const source = join(installedModules, 'ait-core');
+  assert.ok(lstatSync(source, { throwIfNoEntry: false })?.isDirectory(),
+    'An independent ait-core install under skill/ait/node_modules is required');
+
   const root = owner();
-  npmCache = join(root,'npm-cache');
-  const staged = join(root,'core-package');
-  cpSync(source,staged,{recursive:true});
-  const manifest = JSON.parse(readFileSync(join(staged,'package.json'),'utf8'));
-  assert.equal(manifest.version,'0.2.1');
-  manifest.bundledDependencies=Object.keys(manifest.dependencies??{});
-  const dependencyRequire=createRequire(join(source,'package.json'));
-  for(const name of manifest.bundledDependencies){
-    const dep=packageRoot(dependencyRequire.resolve(name),name);
-    cpSync(dep,join(staged,'node_modules',name),{recursive:true});
-  }
-  writeFileSync(join(staged,'package.json'),JSON.stringify(manifest,null,2)+'\n');
+  npmCache = join(root, 'npm-cache');
+  const staged = join(root, 'core-package');
+  const excluded = new Set(['.bin', '.cache', '.npm', '.npmrc', '.package-lock.json', '_cacache']);
+  const packageFile = (file) => !excluded.has(basename(file)) && !lstatSync(file).isSymbolicLink();
+  cpSync(source, staged, { recursive: true, filter: packageFile });
+  cpSync(installedModules, join(staged, 'node_modules'), {
+    recursive: true,
+    filter: (file) => file !== source && packageFile(file),
+  });
+
+  const manifestPath = join(staged, 'package.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  assert.equal(manifest.name, 'ait-core');
+  assert.equal(manifest.version, coreVersion);
+  manifest.bundledDependencies = Object.keys(manifest.dependencies);
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+
   const npmCli=[process.env.npm_execpath,join(dirname(process.execPath),'node_modules/npm/bin/npm-cli.js'),join(dirname(dirname(process.execPath)),'lib/node_modules/npm/bin/npm-cli.js')].find(p=>p&&existsSync(p));
   assert.ok(npmCli,'npm-cli.js is required for real install validation');
   const result = run(process.execPath, [npmCli,'pack','--json','--ignore-scripts','--pack-destination',root], staged);
   assert.equal(result.status, 0, result.stderr);
   const [packed] = JSON.parse(result.stdout);
-  assert.deepEqual(new Set(packed.bundled),new Set(manifest.bundledDependencies));
+  for (const name of manifest.bundledDependencies) {
+    assert.ok(packed.bundled.includes(name), `Missing bundled dependency: ${name}`);
+  }
   const tarball = join(root, packed.filename);
   assert.equal(existsSync(tarball), true);
   return tarball;
@@ -139,7 +143,7 @@ test('real offline tarball install, check, update, and recoverable uninstall', {
   const backup = join(root, 'backups');
 
   const installed = ok(invoke(installer, 'install', prefix, backup, [], { input: 'must-not-be-read\n' }));
-  assert.deepEqual({ action: installed.action, skillVersion: installed.skillVersion, version: installed.version }, { action: 'install', skillVersion: '0.3.0', version: '0.2.1' });
+  assert.deepEqual({ action: installed.action, skillVersion: installed.skillVersion, version: installed.version }, { action: 'install', skillVersion, version: coreVersion });
   assert.equal(installed.metadata, '.ait-install.json');
   assert.equal(existsSync(join(prefix, 'node_modules', 'ait-core', 'package.json')), true);
   assert.equal(existsSync(join(prefix, 'project-docs')), false);
@@ -147,7 +151,7 @@ test('real offline tarball install, check, update, and recoverable uninstall', {
   fail(invoke(installer,'install',prefix,backup),'TARGET_EXISTS');
 
   const checked = ok(run(process.execPath, [installer, 'check', '--prefix', prefix], root));
-  assert.deepEqual({ installed: checked.installed, managed: checked.managed, valid: checked.valid, skillVersion: checked.skillVersion, version: checked.version }, { installed: true, managed: true, valid: true, skillVersion: '0.3.0', version: '0.2.1' });
+  assert.deepEqual({ installed: checked.installed, managed: checked.managed, valid: checked.valid, skillVersion: checked.skillVersion, version: checked.version }, { installed: true, managed: true, valid: true, skillVersion, version: coreVersion });
 
   writeFileSync(join(prefix, 'custom-user-file.txt'), Buffer.from([0, 1, 2, 255]));
   const updated = ok(invoke(installer, 'update', prefix, backup));

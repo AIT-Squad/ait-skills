@@ -10,7 +10,7 @@ const sourceDir = path.dirname(fileURLToPath(import.meta.url));
 const nodeMajor = Number(process.versions.node.split(".")[0]);
 const metadataName = ".ait-install.json";
 let skillVersion;
-const requiredCoreVersion = "0.2.1";
+const requiredCoreVersion = "0.4.3";
 const assetNames = [
   "SKILL.md", "README.md", "install.mjs", "bin", "agents", "references",
   "sub-skills", "templates", ".claude-plugin",
